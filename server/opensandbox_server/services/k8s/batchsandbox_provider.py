@@ -100,6 +100,9 @@ _ANNOUNCE_POD_IPV4 = """
 case "${ARP_REFRESH_POD_IP:-}" in
     ''|*[!0-9.]*|0.0.0.0) exit 0 ;;
 esac
+if [ "$ARP_REFRESH_POD_IP" = "${ARP_REFRESH_HOST_IP:-}" ]; then
+    exit 0
+fi
 
 if ! /bin/busybox arping -U -b -c 1 -I eth0 -s "$ARP_REFRESH_POD_IP" "$ARP_REFRESH_POD_IP"; then
     echo "Failed to announce the Pod IPv4 address" >&2
@@ -107,10 +110,10 @@ fi
 """
 
 
-def _build_arp_refresh_init_container(execd_image: str) -> Dict[str, Any]:
-    return {
+def _build_arp_refresh_init_container(installer: Dict[str, Any]) -> Dict[str, Any]:
+    container = {
         "name": "refresh-pod-arp",
-        "image": execd_image,
+        "image": installer["image"],
         "imagePullPolicy": "IfNotPresent",
         "command": ["/bin/sh", "-c"],
         "args": [_ANNOUNCE_POD_IPV4],
@@ -118,12 +121,12 @@ def _build_arp_refresh_init_container(execd_image: str) -> Dict[str, Any]:
             {
                 "name": "ARP_REFRESH_POD_IP",
                 "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}},
-            }
+            },
+            {
+                "name": "ARP_REFRESH_HOST_IP",
+                "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}},
+            },
         ],
-        "resources": {
-            "requests": {"cpu": "20m", "memory": "32Mi"},
-            "limits": {"cpu": "250m", "memory": "128Mi"},
-        },
         "securityContext": {
             "runAsUser": 0,
             "runAsNonRoot": False,
@@ -132,6 +135,9 @@ def _build_arp_refresh_init_container(execd_image: str) -> Dict[str, Any]:
             "capabilities": {"drop": ["ALL"], "add": ["NET_RAW"]},
         },
     }
+    if "resources" in installer:
+        container["resources"] = installer["resources"]
+    return container
 
 
 class BatchSandboxProvider(WorkloadProvider):
@@ -348,9 +354,20 @@ class BatchSandboxProvider(WorkloadProvider):
         self._merge_pod_spec_extras(
             batchsandbox, extra_volumes, extra_mounts, extra_security_context
         )
-        merged_pod_spec = batchsandbox.get("spec", {}).get("template", {}).get("spec", {})
-        if not windows_profile and not merged_pod_spec.get("hostNetwork"):
-            merged_pod_spec["initContainers"].append(_build_arp_refresh_init_container(execd_image))
+        merged_spec = batchsandbox["spec"]
+        merged_pod_spec = merged_spec["template"]["spec"]
+        host_network = merged_pod_spec.get("hostNetwork")
+        # The controller applies the first shard patch when creating this single Pod.
+        shard_patches = merged_spec.get("shardPatches") or []
+        if shard_patches and isinstance(shard_patches[0], dict):
+            shard_pod_spec = shard_patches[0].get("spec")
+            if isinstance(shard_pod_spec, dict):
+                patched_host_network = shard_pod_spec.get("hostNetwork")
+                if isinstance(patched_host_network, bool):
+                    host_network = patched_host_network
+        if not (windows_profile or host_network):
+            init_containers = merged_pod_spec["initContainers"]
+            init_containers.append(_build_arp_refresh_init_container(init_containers[0]))
         ensure_egress_runtime_compatible(
             egress_settings.network_policy if egress_settings is not None else None,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
