@@ -62,6 +62,8 @@ If `server.api_key` is empty, the server runs without authentication. In non-int
 | `[renew_intent]` | Auto-renew on access (experimental) |
 | `[agent_sandbox]` | Agent sandbox settings for Kubernetes |
 
+New Linux sandboxes with a primary IPv4 address created from a BatchSandbox Pod template with independent Pod networking announce their own address once after `execd-installer` finishes and before the application starts. The init container reuses the server-generated installer's image and resource requirements and runs BusyBox `arping` as UID 0 with only `NET_RAW`. A failed announcement command is logged and startup continues. The namespace admission policy must allow this security context on the init container.
+
 For the full configuration reference with all keys and defaults, see the [server configuration.md](https://github.com/opensandbox-group/OpenSandbox/blob/main/server/configuration.md).
 
 ## Host Bind Mounts

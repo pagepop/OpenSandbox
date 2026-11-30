@@ -213,6 +213,79 @@ class TestBatchSandboxProvider:
             label_selector="opensandbox.io/id=sbx-1",
         )
 
+    @pytest.mark.parametrize(
+        ("host_network", "shard_host_network"),
+        [(False, None), (True, None), (False, True), (True, False), (True, "null")],
+    )
+    def test_arp_refresh_init_defaults_to_the_effective_execd_image(
+        self, mock_k8s_client, tmp_path, host_network, shard_host_network
+    ):
+        execd_image = "registry.example/execd@sha256:" + "a" * 64
+        template = tmp_path / "template.yaml"
+        template.write_text(
+            f"spec:\n  template:\n    spec:\n      hostNetwork: {str(host_network).lower()}\n"
+            "      securityContext:\n        runAsNonRoot: true\n"
+            + (
+                f"  shardPatches:\n  - spec:\n      hostNetwork: {str(shard_host_network).lower()}\n"
+                if shard_host_network is not None
+                else ""
+            )
+        )
+        config = AppConfig(
+            runtime=RuntimeConfig(type="kubernetes", execd_image="execd:test"),
+            kubernetes=KubernetesRuntimeConfig(
+                namespace="test-ns",
+                batchsandbox_template_file=str(template),
+            ),
+        )
+        provider = BatchSandboxProvider(mock_k8s_client, config)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "test-id", "uid": "test-uid"}
+        }
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="example/user-sandbox:latest"),
+            entrypoint=["/bin/bash"],
+            env={"ARP_REFRESH_POD_IP": "192.0.2.100"},
+            resource_limits={"memory": "1Gi"},
+            labels={},
+            expires_at=None,
+            execd_image=execd_image,
+        )
+
+        batch = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        spec = batch["spec"]["template"]["spec"]
+        assert spec["securityContext"]["runAsNonRoot"] is True
+        assert spec["containers"][0].get("securityContext") is None
+        init = spec["initContainers"]
+        expected_host_network = shard_host_network if isinstance(shard_host_network, bool) else host_network
+        expect_refresh = not expected_host_network
+        expected_names = ["execd-installer"] + (["refresh-pod-arp"] if expect_refresh else [])
+        assert spec["hostNetwork"] is host_network
+        assert [item["name"] for item in init] == expected_names
+        if expect_refresh:
+            assert init[1]["image"] == init[0]["image"] == execd_image
+            assert init[1]["command"] == ["/bin/sh", "-c"]
+            assert "/bin/busybox arping -U -b -c 1 -I eth0" in init[1]["args"][0]
+            assert init[1]["securityContext"]["runAsUser"] == 0
+            assert init[1]["securityContext"]["runAsNonRoot"] is False
+            assert init[1]["securityContext"]["capabilities"] == {
+                "drop": ["ALL"],
+                "add": ["NET_RAW"],
+            }
+            assert init[1]["securityContext"]["allowPrivilegeEscalation"] is False
+            assert init[1]["env"] == [
+                {
+                    "name": "ARP_REFRESH_POD_IP",
+                    "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}},
+                },
+                {
+                    "name": "ARP_REFRESH_HOST_IP",
+                    "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}},
+                }
+            ]
+
     def test_create_workload_builds_correct_manifest(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
@@ -339,7 +412,7 @@ spec:
         assert node_selector["kubernetes.io/arch"] == "amd64"
         assert "kubernetes.io/os" not in node_selector
 
-        init_container = pod_spec["initContainers"][0]
+        init_container, = pod_spec["initContainers"]
         assert init_container["command"] == ["/bin/sh", "-c"]
         assert "install.bat" in init_container["args"][0]
         assert "execd.exe" in init_container["args"][0]
@@ -552,6 +625,7 @@ spec:
         assert "chmod 0555 /opt/opensandbox/opensandbox-session-gate" in init_script
         assert init_container["volumeMounts"][0]["name"] == "opensandbox-bin"
         assert "resources" not in init_container
+        assert "resources" not in body["spec"]["template"]["spec"]["initContainers"][1]
 
     def test_create_workload_init_container_with_configured_resources(self, mock_k8s_client):
         provider = BatchSandboxProvider(
@@ -583,6 +657,7 @@ spec:
         init_container = body["spec"]["template"]["spec"]["initContainers"][0]
         assert init_container["resources"]["limits"] == {"cpu": "100m", "memory": "128Mi"}
         assert init_container["resources"]["requests"] == {"cpu": "50m", "memory": "64Mi"}
+        assert body["spec"]["template"]["spec"]["initContainers"][1]["resources"] == init_container["resources"]
 
     def test_create_workload_sets_configured_image_pull_policy(self, mock_k8s_client):
         provider = BatchSandboxProvider(
@@ -2071,7 +2146,7 @@ class TestBatchSandboxProviderEgress:
         assert sidecar["readinessProbe"]["httpGet"]["port"] == 18080
 
         inits = pod_spec.get("initContainers", [])
-        assert len(inits) == 1
+        assert [init["name"] for init in inits] == ["execd-installer", "refresh-pod-arp"]
         execd_init = inits[0]
         assert execd_init["name"] == "execd-installer"
         assert execd_init["image"] == "execd:latest"
