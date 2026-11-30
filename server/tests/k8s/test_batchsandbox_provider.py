@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock
 from fastapi import HTTPException
 from kubernetes.client import ApiException
-from pydantic import ValidationError
 
 from opensandbox_server.api.schema import (
     ImageSpec,
@@ -214,14 +213,11 @@ class TestBatchSandboxProvider:
             label_selector="opensandbox.io/id=sbx-1",
         )
 
-    @pytest.mark.parametrize(
-        ("enabled", "host_network"),
-        [(False, False), (True, False), (True, True)],
-    )
-    def test_arp_refresh_init_uses_only_the_configured_image_and_privilege(
-        self, mock_k8s_client, tmp_path, enabled, host_network
+    @pytest.mark.parametrize("host_network", [False, True])
+    def test_arp_refresh_init_defaults_to_the_effective_execd_image(
+        self, mock_k8s_client, tmp_path, host_network
     ):
-        helper_image = "registry.example/sandbox-python@sha256:" + "a" * 64
+        execd_image = "registry.example/execd@sha256:" + "a" * 64
         template = tmp_path / "template.yaml"
         template.write_text(
             f"spec:\n  template:\n    spec:\n      hostNetwork: {str(host_network).lower()}\n"
@@ -231,7 +227,6 @@ class TestBatchSandboxProvider:
             runtime=RuntimeConfig(type="kubernetes", execd_image="execd:test"),
             kubernetes=KubernetesRuntimeConfig(
                 namespace="test-ns",
-                arp_refresh_init_image=helper_image if enabled else None,
                 batchsandbox_template_file=str(template),
             ),
         )
@@ -248,7 +243,7 @@ class TestBatchSandboxProvider:
             resource_limits={"memory": "1Gi"},
             labels={},
             expires_at=None,
-            execd_image="execd:test",
+            execd_image=execd_image,
         )
 
         batch = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
@@ -256,12 +251,14 @@ class TestBatchSandboxProvider:
         assert spec["securityContext"]["runAsNonRoot"] is True
         assert spec["containers"][0].get("securityContext") is None
         init = spec["initContainers"]
-        expect_refresh = enabled and not host_network
-        expected_names = ["execd-installer"] + (["refresh-pod-arp"] if expect_refresh else [])
+        expected_names = ["execd-installer"] + ([] if host_network else ["refresh-pod-arp"])
         assert spec["hostNetwork"] is host_network
         assert [item["name"] for item in init] == expected_names
-        if expect_refresh:
-            assert init[1]["image"] == helper_image
+        if not host_network:
+            assert init[1]["image"] == init[0]["image"] == execd_image
+            assert init[1]["command"] == ["/bin/sh", "-c"]
+            assert "/bin/busybox arping -U -b -c 1 -I eth0" in init[1]["args"][0]
+            assert init[1]["securityContext"]["runAsUser"] == 0
             assert init[1]["securityContext"]["runAsNonRoot"] is False
             assert init[1]["securityContext"]["capabilities"] == {
                 "drop": ["ALL"],
@@ -274,11 +271,6 @@ class TestBatchSandboxProvider:
                     "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}},
                 }
             ]
-
-    def test_arp_refresh_init_rejects_a_mutable_image_reference(self):
-        with pytest.raises(ValidationError, match="arp_refresh_init_image"):
-            KubernetesRuntimeConfig(arp_refresh_init_image="registry.example/sandbox-python:latest")
-
 
     def test_create_workload_builds_correct_manifest(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
@@ -406,7 +398,7 @@ spec:
         assert node_selector["kubernetes.io/arch"] == "amd64"
         assert "kubernetes.io/os" not in node_selector
 
-        init_container = pod_spec["initContainers"][0]
+        init_container, = pod_spec["initContainers"]
         assert init_container["command"] == ["/bin/sh", "-c"]
         assert "install.bat" in init_container["args"][0]
         assert "execd.exe" in init_container["args"][0]
@@ -2138,7 +2130,7 @@ class TestBatchSandboxProviderEgress:
         assert sidecar["readinessProbe"]["httpGet"]["port"] == 18080
 
         inits = pod_spec.get("initContainers", [])
-        assert len(inits) == 1
+        assert [init["name"] for init in inits] == ["execd-installer", "refresh-pod-arp"]
         execd_init = inits[0]
         assert execd_init["name"] == "execd-installer"
         assert execd_init["image"] == "execd:latest"
